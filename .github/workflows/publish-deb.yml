@@ -1,0 +1,189 @@
+name: Build & Publish syspulse .deb to Nexus (APT)
+
+on:
+  push:
+    branches: ["release"]
+  workflow_dispatch:
+
+env:
+  GO_VERSION: "1.21"
+  APT_DIST: stable
+  APT_COMPONENT: main
+  MSYS_NO_PATHCONV: "1"
+
+jobs:
+  build-publish-verify:
+    runs-on: self-hosted
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # 1. Build static Linux binary
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Build static Linux binary
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+            go build -o dist/syspulse .
+          echo "Binary built: $(ls -lh dist/syspulse)"
+
+      # 2. Package as .deb
+      - name: Package as .deb
+        id: pack
+        run: |
+          set -euo pipefail
+          PKG=syspulse
+          VER=$(sed -n 's/^const Version = "\([0-9.]*\)".*/\1/p' main.go | tr -d '\r')
+          if [ -z "${VER}" ]; then
+            echo "Failed to extract Version from main.go"
+            exit 1
+          fi
+          echo "Building package ${PKG} version ${VER}"
+          echo "pkg_ver=${VER}" >> "$GITHUB_OUTPUT"
+          echo "deb_path=dist/${PKG}_${VER}_amd64.deb" >> "$GITHUB_OUTPUT"
+
+          WIN_PWD=$(pwd -W)
+          docker run --rm \
+            -v "${WIN_PWD}:/work" \
+            -w /work \
+            -e PKG="${PKG}" \
+            -e VER="${VER}" \
+            ubuntu:22.04 bash -c '
+              set -euo pipefail
+              ROOT="/tmp/build/${PKG}_${VER}"
+              rm -rf "${ROOT}"
+              mkdir -p "${ROOT}/DEBIAN" "${ROOT}/usr/bin"
+              cp /work/dist/syspulse "${ROOT}/usr/bin/${PKG}"
+              chmod 755 "${ROOT}/usr/bin/${PKG}"
+
+              cat > "${ROOT}/DEBIAN/control" <<EOF
+Package: ${PKG}
+Version: ${VER}
+Section: utils
+Priority: optional
+Architecture: amd64
+Maintainer: DevOps Team <devops@example.com>
+Description: Lightweight CLI tool for a system health snapshot
+ Reads /proc and reports uptime, load average and memory info.
+Depends: libc6 (>= 2.17)
+EOF
+              chmod 644 "${ROOT}/DEBIAN/control"
+
+              mkdir -p /work/dist
+              dpkg-deb --build --root-owner-group "${ROOT}" "/work/dist/${PKG}_${VER}_amd64.deb"
+              echo "---- dpkg -I ----"
+              dpkg -I "/work/dist/${PKG}_${VER}_amd64.deb"
+              echo "---- dpkg -c ----"
+              dpkg -c "/work/dist/${PKG}_${VER}_amd64.deb"
+            '
+
+      # 3. Publish .deb to Nexus 3 hosted APT repository
+      - name: Upload .deb to Nexus (APT deploy)
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+          DEB_PATH: ${{ steps.pack.outputs.deb_path }}
+          PKG_VER: ${{ steps.pack.outputs.pkg_ver }}
+        run: |
+          set -euo pipefail
+          DEB=$(basename "${DEB_PATH}")
+          WIN_PWD=$(pwd -W)
+
+          docker run --rm \
+            -v "${WIN_PWD}:/work" \
+            -w /work \
+            -e NEXUS_HOST \
+            -e NEXUS_USER \
+            -e NEXUS_PASSWORD \
+            -e DEB_PATH \
+            -e PKG_VER \
+            -e APT_DIST \
+            -e APT_COMPONENT \
+            --entrypoint sh \
+            curlimages/curl:8.10.1 -c '
+              set -euo pipefail
+              curl --fail --silent --show-error \
+                --user "${NEXUS_USER}:${NEXUS_PASSWORD}" \
+                -H "Content-Type: multipart/form-data" \
+                --data-binary "@${DEB_PATH}" \
+                "http://${NEXUS_HOST}:8081/repository/syspulse/"
+
+              echo "Waiting for Nexus APT metadata (InRelease and Packages)..."
+              for i in $(seq 1 15); do
+                if curl -fsS "http://${NEXUS_HOST}:8081/repository/syspulse/dists/${APT_DIST}/InRelease" >/dev/null 2>&1 \
+                   && curl -fsS "http://${NEXUS_HOST}:8081/repository/syspulse/dists/${APT_DIST}/${APT_COMPONENT}/binary-amd64/Packages" | grep -q "Version: ${PKG_VER}"; then
+                  echo "APT metadata ready (attempt ${i})."
+                  break
+                fi
+                sleep 2
+              done
+
+              echo "---- Generated Packages metadata ----"
+              curl -fsS "http://${NEXUS_HOST}:8081/repository/syspulse/dists/${APT_DIST}/${APT_COMPONENT}/binary-amd64/Packages"
+            '
+          echo "Package ${DEB} deployed to Nexus APT repository 'syspulse'."
+
+      # 4. Verify install via apt in a clean Ubuntu 22.04 container (GPG signed-by)
+      - name: Verify install via apt in Ubuntu container
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+          EXPECTED_VER: ${{ steps.pack.outputs.pkg_ver }}
+        run: |
+          set -euo pipefail
+          echo "Installing syspulse from Nexus inside a clean ubuntu:22.04 with GPG signed-by..."
+          WIN_PWD=$(pwd -W)
+
+          docker run --rm \
+            -v "${WIN_PWD}/gpg:/gpg:ro" \
+            -e NEXUS_HOST \
+            -e APT_DIST \
+            -e APT_COMPONENT \
+            -e EXPECTED_VER \
+            ubuntu:22.04 bash -c '
+              set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg apt-transport-https
+
+              install -d -m 0755 /usr/share/keyrings
+              gpg --dearmor < /gpg/syspulse-archive-keyring.asc > /usr/share/keyrings/syspulse-archive-keyring.gpg
+              chmod 644 /usr/share/keyrings/syspulse-archive-keyring.gpg
+
+              echo "deb [arch=amd64 signed-by=/usr/share/keyrings/syspulse-archive-keyring.gpg] http://${NEXUS_HOST}:8081/repository/syspulse/ ${APT_DIST} ${APT_COMPONENT}" \
+                > /etc/apt/sources.list.d/syspulse.list
+
+              apt-get update
+              apt-get install -y syspulse
+
+              echo "---- package info ----"
+              dpkg -s syspulse | grep -E "^(Package|Version|Architecture)"
+
+              echo "---- run app ----"
+              ACTUAL_VER=$(syspulse --version)
+              echo "${ACTUAL_VER}"
+              if [ "${ACTUAL_VER}" != "syspulse ${EXPECTED_VER}" ]; then
+                echo "Version mismatch: expected syspulse ${EXPECTED_VER}, got ${ACTUAL_VER}"
+                exit 1
+              fi
+              syspulse
+            '
+          echo "Verification passed: syspulse installed from Nexus with GPG signature verification and runs correctly."
+
+      # 5. Save .deb artifact for audit
+      - name: Save .deb as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: syspulse-deb
+          path: dist/*.deb
+          retention-days: 7
